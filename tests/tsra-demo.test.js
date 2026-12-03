@@ -24,6 +24,7 @@ async function setup(t) {
     alter table parent_children add unique (parent_email, child_id);
     alter table teacher_student add primary key (teacher_id, student_id, subject);
     alter table users add unique (email);
+    alter table users add column dob date, add column gender text, add column state text, add column country text;
     insert into schools (name, curriculum, academic_structure) values
       ('TSRA', 'IB', '{"grades":[{"name":"Grade 6","sections":[{"name":"A","classTeacherEmail":"original@example.invalid"}]}]}'),
       ('Other school', 'CBSE', null);
@@ -35,6 +36,13 @@ async function setup(t) {
 
 test('provisions the CBSE demo cohort and can be rerun without duplicating links', async (t) => {
   const db = await setup(t);
+  await db.exec(`
+    insert into users (name, email, role, school_id, school, dob, onboarding_complete)
+    select 'Aarav Sharma', 's1@aivorah.demo', 'student', id, name, '2013-06-14', true
+    from schools where name = 'TSRA';
+    insert into user_preferences (user_email, data)
+    values ('s1@aivorah.demo', '{"avatarStyle":"explorer"}');
+  `);
   await db.exec(seedSql('check'));
   await db.exec(seedSql('apply', ids));
   await db.exec(seedSql('apply', ids));
@@ -45,21 +53,28 @@ test('provisions the CBSE demo cohort and can be rerun without duplicating links
     where email like '%@aivorah.demo' group by role order by role`), [
     { role: 'parent', count: 5 }, { role: 'student', count: 7 }, { role: 'teacher', count: 3 },
   ]);
-  assert.deepEqual((await rows(`select grade, section, array_agg(name order by name) as students
+  assert.deepEqual(await rows(`select count(*)::int as count from users
+    where email like '%@aivorah.demo' and name ~ '^[A-Z][a-z]+ [A-Z][a-z]+$'
+    and gender in ('Male', 'Female') and dob is not null
+    and location = 'Hyderabad, India' and state = 'Telangana' and country = 'India'
+    and onboarding_complete and status = 'active'`), [{ count: 15 }]);
+  assert.deepEqual((await rows(`select grade, section, array_agg(upper(split_part(email, '@', 1)) order by email) as students
     from users where role = 'student' and curriculum = 'CBSE' group by grade, section order by grade, section`)), [
     { grade: 'Grade 8', section: 'A', students: ['S1', 'S4', 'S7'] },
     { grade: 'Grade 8', section: 'B', students: ['S3', 'S6'] },
     { grade: 'Grade 9', section: 'A', students: ['S2', 'S5'] },
   ]);
-  assert.deepEqual(await rows(`select split_part(parent_email, '@', 1) as parent, array_agg(u.name order by u.name) as children
+  assert.deepEqual(await rows(`select split_part(parent_email, '@', 1) as parent,
+    array_agg(upper(split_part(u.email, '@', 1)) order by u.email) as children
     from parent_children p join users u on u.id = p.child_id group by parent order by parent`), [
     { parent: 'p1', children: ['S1', 'S2'] }, { parent: 'p2', children: ['S3'] },
     { parent: 'p3', children: ['S4'] }, { parent: 'p4', children: ['S5'] },
     { parent: 'p5', children: ['S6'] }, { parent: 't1', children: ['S7'] },
   ]);
-  assert.deepEqual(await rows(`select t.name, l.subject, array_agg(s.name order by s.name) as students
+  assert.deepEqual(await rows(`select upper(split_part(t.email, '@', 1)) as name, l.subject,
+    array_agg(upper(split_part(s.email, '@', 1)) order by s.email) as students
     from teacher_student l join users t on l.teacher_id = t.id join users s on l.student_id = s.id
-    group by t.name, l.subject order by t.name, l.subject`), [
+    group by t.email, l.subject order by t.email, l.subject`), [
     { name: 'T1', subject: 'Homeroom', students: ['S1', 'S4', 'S7'] },
     { name: 'T1', subject: 'Mathematics', students: ['S1', 'S3', 'S4', 'S6', 'S7'] },
     { name: 'T2', subject: 'English', students: ['S2', 'S3', 'S5', 'S6'] },

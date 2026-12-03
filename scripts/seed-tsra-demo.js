@@ -1,14 +1,15 @@
-// From aivorah-db: node --env-file=.env scripts/seed-tsra-demo.js <check|apply|verify>
-// The shared live backend uses the Test DB project in the deployment runbook.
+// From aivorah-db: node --env-file=.env scripts/seed-tsra-demo.js <check|apply|verify|verify-live>
+// Confirm TEST_REF is the project used by the active Render services before applying.
 // Set SUPABASE_ACCESS_TOKEN, FIREBASE_API_KEY and TSRA_DEMO_PASSWORD in the environment.
 // Use a private, generated password and share it through the team's credential store.
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { fail, query } = require('./lib');
+const { fail, query, resolveEnv } = require('./lib');
 
-const PROJECT_REF = 'xmwzifxlpmgsrxgxsgan';
-// The deployed website currently serves its account routes from this origin.
-const LIVE_URL = 'https://aivorah.ai';
+// These are the account and roster services in the deployed Expo website.
+const AUTH_URL = 'https://aivorah-auth-service-1.onrender.com';
+const PROFILE_URL = 'https://aivorah-profile-service-h51m.onrender.com';
+const STUDENTS_URL = 'https://aivorah-students-service-1.onrender.com';
 const students = [
   ['s1', 'Grade 8', 'A'], ['s2', 'Grade 9', 'A'], ['s3', 'Grade 8', 'B'],
   ['s4', 'Grade 8', 'A'], ['s5', 'Grade 9', 'A'], ['s6', 'Grade 8', 'B'],
@@ -20,6 +21,23 @@ const classes = [
   { grade: 'Grade 9', section: 'A', teacher: 't2', subjects: { t2: ['Science', 'English'] } },
 ];
 const children = { p1: ['s1', 's2'], p2: ['s3'], p3: ['s4'], p4: ['s5'], p5: ['s6'], t1: ['s7'] };
+const people = {
+  s1: ['Aarav Sharma', 'Male', '2013-06-14', 'explorer', 'visual'],
+  s2: ['Ananya Sharma', 'Female', '2012-07-22', 'artist', 'reading'],
+  s3: ['Meera Rao', 'Female', '2013-05-09', 'scientist', 'hands-on'],
+  s4: ['Vivaan Reddy', 'Male', '2013-08-17', 'gamer', 'visual'],
+  s5: ['Diya Patel', 'Female', '2012-04-26', 'scholar', 'reading'],
+  s6: ['Kabir Mehta', 'Male', '2013-03-08', 'creator', 'hands-on'],
+  s7: ['Isha Nair', 'Female', '2013-09-21', 'dreamer', 'visual'],
+  t1: ['Arjun Nair', 'Male', '1985-11-12', 'leader'],
+  t2: ['Lakshmi Iyer', 'Female', '1987-03-18', 'scientist'],
+  t3: ['Rohan Deshmukh', 'Male', '1989-07-06', 'scholar'],
+  p1: ['Priya Sharma', 'Female', '1985-08-19', 'casual'],
+  p2: ['Vikram Rao', 'Male', '1983-09-23', 'casual'],
+  p3: ['Kavya Reddy', 'Female', '1988-05-11', 'artist'],
+  p4: ['Neha Patel', 'Female', '1986-02-26', 'creator'],
+  p5: ['Sanjay Mehta', 'Male', '1984-06-30', 'explorer'],
+};
 const email = (alias) => `${alias}@aivorah.demo`;
 const teachers = ['t1', 't2', 't3'].map((alias) => {
   const byGrade = new Map();
@@ -30,7 +48,7 @@ const teachers = ['t1', 't2', 't3'].map((alias) => {
   const teaches = Array.from(byGrade, ([grade, subjects]) => ({ grade, curriculum: 'CBSE', subjects: [...subjects] }));
   return {
     alias, role: 'teacher', curriculum: 'CBSE', grade: teaches[0].grade,
-    preferences: { teaches, teachGrade: teaches[0].grade, teachCurriculum: 'CBSE',
+    preferences: { teaches, teachGrade: teaches[0].grade, teachCurriculum: 'CBSE', teacherRole: 'Teacher',
       ...(children[alias] ? { roles: ['teacher', 'parent'] } : {}) },
   };
 });
@@ -41,9 +59,14 @@ const accounts = [
   })),
   ...teachers,
   ...['p1', 'p2', 'p3', 'p4', 'p5'].map((alias) => ({ alias, role: 'parent' })),
-].map((account) => ({
-  ...account, email: email(account.alias), name: account.alias.toUpperCase(),
-}));
+].map((account) => {
+  const [name, gender, dob, avatarStyle, learningStyle] = people[account.alias];
+  return {
+    ...account, email: email(account.alias), name, gender, dob,
+    location: 'Hyderabad, India', state: 'Telangana', country: 'India',
+    preferences: { ...account.preferences, avatarStyle, ...(learningStyle && { learningStyle }) },
+  };
+});
 
 const parentLinks = Object.entries(children).flatMap(([parent, kids]) =>
   kids.map((child) => ({ parent: email(parent), student: email(child) })));
@@ -78,10 +101,10 @@ async function firebase(action, account, password) {
 async function verifyLogin(account, credential) {
   const headers = { Authorization: `Bearer ${credential.idToken}`, 'Content-Type': 'application/json' };
   const [profileRes, prefsRes] = await Promise.all([
-    fetch(`${LIVE_URL}/user/sync`, {
+    fetch(`${AUTH_URL}/user/sync`, {
       method: 'POST', headers, body: JSON.stringify({ email: account.email }), signal: AbortSignal.timeout(45_000),
     }),
-    fetch(`${LIVE_URL}/user/preferences?email=${encodeURIComponent(account.email)}`, {
+    fetch(`${PROFILE_URL}/user/preferences?email=${encodeURIComponent(account.email)}`, {
       headers, signal: AbortSignal.timeout(45_000),
     }),
   ]);
@@ -89,17 +112,22 @@ async function verifyLogin(account, credential) {
     throw new Error(`${account.alias}: profile HTTP ${profileRes.status}, preferences HTTP ${prefsRes.status}`);
   }
   const [profile, prefs] = await Promise.all([profileRes.json(), prefsRes.json()]);
-  if (profile.role !== account.role || profile.school?.trim().toLowerCase() !== 'tsra' || !profile.schoolId
+  if (!profile.id || !profile.role) throw new Error(`${account.alias}: Firebase works but the backend has no profile`);
+  if (profile.role !== account.role || profile.name !== account.name || profile.gender !== account.gender
+      || profile.dob !== account.dob || profile.location !== account.location
+      || profile.state !== account.state || profile.country !== account.country
+      || profile.school?.trim().toLowerCase() !== 'tsra' || !profile.schoolId
       || (account.grade && profile.grade !== account.grade)
+      || (account.section && (profile.section ?? prefs?.section) !== account.section)
       || (account.curriculum && profile.curriculum !== account.curriculum)
-      || !profile.onboardingComplete || profile.mustChangePassword
-      || prefs?.accountStatus !== 'active'
+      || profile.status !== 'active' || profile.onboardingComplete !== true || profile.mustChangePassword
+      || prefs?.accountStatus !== 'active' || prefs?.firebaseUid !== credential.localId
       || (account.alias === 't1' && !profile.roles?.includes('parent'))) {
     throw new Error(`${account.alias}: backend returned an unexpected login profile`);
   }
   const expectedChildren = children[account.alias];
   if (expectedChildren) {
-    const response = await fetch(`${LIVE_URL}/parent/${encodeURIComponent(account.email)}/children`, {
+    const response = await fetch(`${STUDENTS_URL}/parent/${encodeURIComponent(account.email)}/children`, {
       headers, signal: AbortSignal.timeout(45_000),
     });
     if (!response.ok) throw new Error(`${account.alias}: children HTTP ${response.status}`);
@@ -113,9 +141,14 @@ async function verifyLogin(account, credential) {
 }
 
 async function main(mode) {
-  if (!['check', 'apply', 'verify'].includes(mode)) fail('Usage: node scripts/seed-tsra-demo.js <check|apply|verify>');
-  await query(PROJECT_REF, seedSql('check'));
-  console.log('TSRA school, admin, and homeroom preflight passed.');
+  if (!['check', 'apply', 'verify', 'verify-live'].includes(mode)) {
+    fail('Usage: node scripts/seed-tsra-demo.js <check|apply|verify|verify-live>');
+  }
+  const projectRef = mode === 'verify-live' ? null : resolveEnv('test').ref;
+  if (projectRef) {
+    await query(projectRef, seedSql('check'));
+    console.log('TSRA school, admin, and homeroom preflight passed.');
+  }
   if (mode === 'check') return;
 
   const password = process.env.TSRA_DEMO_PASSWORD;
@@ -135,10 +168,12 @@ async function main(mode) {
     credentials[account.alias] = credential;
   }
   const identities = Object.fromEntries(accounts.map(({ alias }) => [alias, credentials[alias].localId]));
-  if (mode === 'apply') await query(PROJECT_REF, seedSql('apply', identities));
-  await query(PROJECT_REF, seedSql('verify', identities));
-  await Promise.all(accounts.map((account) => verifyLogin(account, credentials[account.alias])));
+  if (mode === 'apply') await query(projectRef, seedSql('apply', identities));
+  if (projectRef) await query(projectRef, seedSql('verify', identities));
+  const results = await Promise.allSettled(accounts.map((account) => verifyLogin(account, credentials[account.alias])));
+  const errors = results.filter((result) => result.status === 'rejected').map((result) => result.reason.message);
+  if (errors.length) throw new Error(errors.join('\n'));
 }
 
 if (require.main === module) main(process.argv[2]).catch((error) => fail(error.message));
-module.exports = { seedSql };
+module.exports = { accounts, children, seedSql };
