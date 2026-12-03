@@ -26,7 +26,9 @@ test('attendance drafts, submissions and corrections persist with revision check
       "insert into public.attendance_records (student_id, school_id, grade, section, date, status) values ($1, $2, 'Grade 5', 'A', '2026-09-01', 'present')",
       [student, school],
     );
+    await assert.rejects(db.query('select version, draft, finalized from public.attendance_sessions'), { code: '42P01' });
     await migrate('0037_teacher_attendance_workflow.sql');
+    assert.deepEqual((await db.query('select version, draft, finalized from public.attendance_sessions')).rows, []);
 
     await db.exec('set role authenticated');
     await assert.rejects(
